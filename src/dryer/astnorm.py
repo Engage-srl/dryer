@@ -18,6 +18,7 @@ _SKIP = {
     "block_comment",
     "documentation_comment",
     "doc_comment",
+    "multiline_comment",
 }
 
 _IDENTIFIERS = {
@@ -68,6 +69,10 @@ _LITERALS = {
     "template_string",
     "regex",
     "regex_literal",
+    "line_string_literal",
+    "multi_line_string_literal",
+    "nil_literal",
+    "real_literal",
 }
 
 _OPERATORS = {
@@ -117,6 +122,8 @@ _OPERATORS = {
     ":=",
     "=>",
     "?",
+    "...",
+    "..<",
 }
 
 _CALLS = {
@@ -136,14 +143,17 @@ _ATTRIBUTES = {
     "navigation_expression",
 }
 
+# The spelling is the structure: Swift spells >= as custom_operator, and an
+# argument label is part of the call name. A trailing closure's label is an
+# identifier placed directly on the call_suffix, not a value_argument_label.
+_TEXT_SYMBOLS = {"custom_operator", "value_argument_label"}
+
 _SCOPED = {
     "scoped_identifier",
     "scoped_type_identifier",
 }
 
 _ARG_LISTS = {"argument_list", "arguments", "call_suffix"}
-# Dart spells some operators as named leaves, which carry no token child.
-_OPERATOR_LEAVES = {"additive_operator", "equality_operator", "minus_operator"}
 _TYPE_ARGS = {"type_arguments", "type_parameters"}
 
 LANGUAGE_OPERATORS = {
@@ -154,8 +164,12 @@ _INTERPOLATIONS = {
     "interpolation",
     "interpolated_identifier",
     "interpolated_expression",
-    "template_substitution",
 }
+# Dart interpolates with `template_substitution`. TypeScript template strings use the
+# same node and stay literals.
+_DART_INTERPOLATION = "template_substitution"
+# Dart spells some operators as named leaves, which carry no token child.
+_OPERATOR_LEAVES = {"additive_operator", "equality_operator", "minus_operator"}
 
 _DATA: bytes = b""
 _EXTRA_OPERATORS: frozenset[str] = frozenset()
@@ -180,11 +194,12 @@ _PENDING = object()
 def _is_literal(node) -> bool:
     if node.type not in _LITERALS:
         return False
-    if node.type in {"string", "string_literal"} and any(
-        child.type in _INTERPOLATIONS for child in node.children
-    ):
+    if any(child.type in _INTERPOLATIONS for child in node.children):
         return False
-    return True
+    return not (
+        node.type == "string_literal"
+        and any(child.type == _DART_INTERPOLATION for child in node.children)
+    )
 
 
 def _named_before_args(node):
@@ -215,10 +230,6 @@ _DART_MEMBERS = {
     "conditional_assignable_selector",
     "cascade_selector",
 }
-
-
-def _dart_called(node) -> bool:
-    """Dart calls are flat: the name, then a `selector` holding the arguments."""
 
 
 def _dart_holder(node):
@@ -258,6 +269,13 @@ def _named_leaf(node, head: bool):
     return _PENDING
 
 
+def _trailing_label(node) -> bool:
+    """A trailing-closure label sits on the call, so its spelling stays."""
+
+    parent = node.parent
+    return parent is not None and parent.type == "call_suffix" and node.type in _IDENTIFIERS
+
+
 def _try_leaf(node, mode: str, head: bool):
     if mode == "callee":
         return _callee_leaf(node)
@@ -267,6 +285,8 @@ def _try_leaf(node, mode: str, head: bool):
         return None
     if node.type in _OPERATORS or node.type in _EXTRA_OPERATORS:
         return [K("symbol"), node.type]
+    if node.type in _TEXT_SYMBOLS or _trailing_label(node):
+        return [K("symbol"), _text(node)]
     if not node.is_named:
         return None
     if node.type in _OPERATOR_LEAVES:
@@ -288,19 +308,30 @@ def _call_jobs(node):
     return jobs
 
 
-def _member(node):
-    *objects, name = node.named_children
-    safe = False
-    if name.type == "navigation_suffix" and name.named_children:
-        safe = any(child.type == "?." for child in name.children)
-        name = name.named_children[-1]
-    return objects, name, safe
+def _member_name(node):
+    """Swift and Kotlin wrap the member in navigation_suffix. The name inside is the member."""
+
+    if node.type != "navigation_suffix":
+        return node
+    for child in node.named_children:
+        if child.type in _IDENTIFIERS:
+            return child
+    return node
+
+
+def _attr_ends(node):
+    named = list(node.named_children)
+    if not named:
+        return [], None, False
+    *objects, name = named
+    safe = name.type == "navigation_suffix" and any(child.type == "?." for child in name.children)
+    return objects, _member_name(name), safe
 
 
 def _attr_jobs(node, head: bool):
-    if not node.named_children:
+    objects, name, _ = _attr_ends(node)
+    if name is None:
         return []
-    objects, name, _ = _member(node)
     jobs = [(obj, "norm", False) for obj in objects]
     if name.type in _IDENTIFIERS:
         return jobs
@@ -387,9 +418,9 @@ def _assemble_call(node, cache):
 
 
 def _assemble_attr(node, head: bool, cache):
-    if not node.named_children:
+    objects, name, safe = _attr_ends(node)
+    if name is None:
         return [K(node.type)]
-    objects, name, safe = _member(node)
     parts = [K(node.type)]
     for obj in objects:
         norm = cache[(id(obj), "norm", False)]
